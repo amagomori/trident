@@ -2852,6 +2852,7 @@ version = "1.0.0"
 dependencies = [
  "ab_glyph",
  "ab_glyph_rasterizer",
+ "allocation-counter",
  "bytemuck",
  "glow",
  "harfrust",
