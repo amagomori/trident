@@ -1,4 +1,5 @@
 """Capture successive redraws from a real tmux client. The Rust test checks the pixels."""
+import base64
 import fcntl
 import os
 import pty
@@ -26,9 +27,10 @@ script = (
     + "printf SCROLLED; exec sleep 120"
 )
 os.chdir(root)
-# A status-only refresh prints this after any pending pane redraw, without
-# forcing a fresh pane repaint that could hide a replay bug.
-Path("tmux.conf").write_text("set -g status-format[0] '#{TRIDENT_FRAME}'\n")
+Path("tmux.conf").write_text(
+    "set -as terminal-features ',xterm-256color:clipboard'\n"
+    "set -g status-format[0] '#{TRIDENT_FRAME}'\n"
+)
 pid, fd = pty.fork()
 if pid == 0:
     pixels = (1896, 1107) if pdf else (1264, 820)
@@ -60,9 +62,23 @@ def read_until(marker):
 
 
 def fence(name):
-    marker = f"FRAME-{name}!"
-    ctl("set-environment", "TRIDENT_FRAME", marker, ";", "refresh-client", "-S")
-    read_until(marker.encode())
+    # tmux can discard ordinary client output under backpressure, then repaint
+    # asynchronously. Old tmux can still refresh its status line while blocked.
+    # Send a probe through ordinary output (OSC 52 to our private PTY), then a
+    # status-only refresh ordered after pending redraws. Require both; never
+    # force a pane repaint or retry a pixel assertion.
+    end = time.monotonic() + 30
+    attempt = 0
+    while time.monotonic() < end:
+        marker = f"FRAME-{name}-{attempt}!"
+        ctl("set-buffer", "-w", marker, ";", "set-environment", "TRIDENT_FRAME",
+            marker, ";", "refresh-client", "-S")
+        read_until(marker.encode())
+        if b"\x1b]52;;" + base64.b64encode(marker.encode()) + b"\a" in data:
+            return
+        attempt += 1
+        time.sleep(.05)  # Don't keep a blocked client busy with more probes.
+    raise TimeoutError(f"tmux did not resume output for {name}")
 
 
 def frame(name):
