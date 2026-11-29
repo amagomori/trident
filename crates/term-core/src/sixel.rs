@@ -216,7 +216,15 @@ impl Decoder {
         let needed = (self.y + 6) * stride;
         let cap = self.packed.capacity();
         if needed > cap {
-            let target = needed.max(cap * 2).min(height * stride);
+            let raster_len = height * stride;
+            let target = needed.max(cap * 2).min(raster_len);
+            // ST need not follow a band advance. Leave room for the last
+            // (possibly partial) band if it would otherwise grow the buffer.
+            let target = if raster_len - target <= 6 * stride {
+                raster_len
+            } else {
+                target
+            };
             self.packed.reserve_exact(target - self.packed.len());
         }
         for row in self.rows.drain(..) {

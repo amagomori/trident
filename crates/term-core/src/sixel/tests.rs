@@ -13,11 +13,14 @@ fn dense_bands_transfer_their_allocation_to_the_image() {
         decoder.put(b).unwrap();
     }
     for band in 1..=3 {
-        for &b in b"!16~!16~$#2;2;0;0;100@#1-" {
+        for &b in b"!16~!16~$#2;2;0;0;100@#1" {
             decoder.put(b).unwrap();
         }
-        assert_eq!(decoder.packed.len(), band * 6 * 32);
-        assert!(decoder.rows.is_empty());
+        if band < 3 {
+            decoder.put(b'-').unwrap();
+            assert_eq!(decoder.packed.len(), band * 6 * 32);
+            assert!(decoder.rows.is_empty());
+        }
     }
     let ptr = decoder.packed.as_ptr().cast::<u8>();
     let img = decoder.finish().unwrap();
