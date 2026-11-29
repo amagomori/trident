@@ -28,15 +28,11 @@ _terminal_report_cwd() {
 }
 _terminal_mark_prompt() {
     emulate -L zsh
-    local start=$'%{\e]133;A\a%}' end=$'%{\e]777;trident;prompt-input;ready\a\e]133;B\a%}'
-    local odd_end="{$end%}"
+    # A trailing % (including one from PROMPT_SUBST) consumes the NUL,
+    # not the suffix's opening %. Otherwise NUL occupies no terminal column.
+    local start=$'%{\e]133;A\a%}' end=$'\0%{\e]777;trident;prompt-input;ready\a\e]133;B\a%}'
     local prompt_text=${PS1//"$start"}
-    prompt_text=${prompt_text//"$odd_end"}
     prompt_text=${prompt_text//"$end"}
-    # zsh ignores an unmatched final %. Use it to open a distinct outer
-    # span so removing our suffix later leaves the user's % intact.
-    local percents=${prompt_text##*[^%]}
-    (( ${#percents} % 2 )) && end=$odd_end
     PS1=$start$prompt_text$end
 }
 _terminal_print_prompt() {

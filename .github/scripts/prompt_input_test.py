@@ -38,7 +38,7 @@ def exercise_zsh_marks(fd, until, integration):
         assert b"\x1b]133;D;%d\x07" % status in paint, paint
         for mark in (start, READY, end):
             assert paint.count(mark) == 1, paint
-        assert start + expected + READY + end in paint, paint
+        assert start + expected + READY + end in paint.replace(b"\0" + READY, READY), paint
 
     prompt("PS1='first:%?> '; false", b"first:1> ", 1)
     prompt("PROMPT='second:%?> '", b"second:0> ")
@@ -48,10 +48,12 @@ def exercise_zsh_marks(fd, until, integration):
         prompt("PS1='tail" + "%" * n + "'", b"tail" + b"%" * (n // 2))
         prompt("true", b"tail" + b"%" * (n // 2))
 
+    prompt("setopt prompt_subst; tail='%%%'; PS1='expanded:${tail}'", b"expanded:%")
+    prompt("tail='%%%%'", b"expanded:%%")
+
     # The new hooks run this round in registration order, including on failure.
     # PROMPT_SUBST must still see the pipeline's status when zsh expands PS1.
-    prompt("setopt prompt_subst; "
-           "theme() { PS1=$'line1\\n%F{red}line2%f:%?:${pipestatus}'; }; "
+    prompt("theme() { PS1=$'line1\\n%F{red}line2%f:%?:${pipestatus}'; }; "
            "finish() { PS1+='!'; }; "
            "precmd_functions+=(theme finish); true | (exit 23)",
            b"line1\r\n\x1b[31mline2\x1b[39m:23:0 23!", 23)
@@ -111,7 +113,7 @@ def exercise(shell, kind, features=None):
             initial = until(lambda output: READY in output and b"\x1b]133;B\x07" in output
                             and (kind != "zsh" or ZLE_READY in output))
             if kind == "zsh":
-                assert b"\x1b]133;A\x07> " + READY + b"\x1b]133;B\x07" in initial, initial
+                assert b"\x1b]133;A\x07> \0" + READY + b"\x1b]133;B\x07" in initial, initial
                 exercise_zsh_marks(fd, until, integration)
             if kind == "fish":
                 # Ordinary themes replace fish_prompt after integration is sourced.
