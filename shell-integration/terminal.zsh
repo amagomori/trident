@@ -26,6 +26,33 @@ _terminal_report_cwd() {
     local LC_ALL=C
     printf '\033]7;file://%s%s\007' "$HOST" "${PWD//(#m)[^a-zA-Z0-9\/._~-]/%${(l:2::0:)$(( [##16] #MATCH ))}}"
 }
+_terminal_mark_prompt() {
+    emulate -L zsh
+    # A trailing % (including one from PROMPT_SUBST) consumes the NUL,
+    # not the suffix's opening %. Otherwise NUL occupies no terminal column.
+    local start=$'%{\e]133;A\a%}' end=$'\0%{\e]777;trident;prompt-input;ready\a\e]133;B\a%}'
+    local prompt_text=${PS1//"$start"}
+    prompt_text=${prompt_text//"$end"}
+    PS1=$start$prompt_text$end
+}
+_terminal_print_prompt() {
+    _terminal_mark_prompt
+    print -rn -- "$PS1"
+    return "$1"
+}
+_terminal_prompt_precmd() {
+    local exit_code=$?
+    emulate -L zsh
+    if [[ ${precmd_functions[-1]} == _terminal_prompt_precmd ]]; then
+        _terminal_mark_prompt
+    else
+        # zsh already copied this round's hook list. Finish this prompt
+        # after those hooks, then wrap directly on subsequent prompts.
+        precmd_functions=(${precmd_functions:#_terminal_prompt_precmd} _terminal_prompt_precmd)
+        builtin sched +0 'PS1="$(_terminal_print_prompt "$?")"'
+    fi
+    return "$exit_code"
+}
 _terminal_precmd() {
     local exit_code=$?
     printf '\033]133;D;%s\007' "$exit_code"
@@ -36,5 +63,5 @@ _terminal_preexec() {
     printf '\033]133;C\007'
 }
 add-zsh-hook precmd _terminal_precmd
+add-zsh-hook precmd _terminal_prompt_precmd
 add-zsh-hook preexec _terminal_preexec
-PS1=$'%{\e]133;A\a%}'"${PS1}"$'%{\e]777;trident;prompt-input;ready\a\e]133;B\a%}'

@@ -24,6 +24,41 @@ ROOT = Path(__file__).resolve().parents[2]
 QUERY = b"\x1b[1114109u"
 READY = b"\x1b]777;trident;prompt-input;ready\x07"
 REPLY = re.compile(rb"\x1b]777;trident;prompt-input;data;(\d+);([A-Za-z0-9+/=]*);(scalar|glyph)\x07")
+ZLE_READY = b"\x1b[?2004h"
+
+
+def exercise_zsh_marks(fd, until, integration):
+    start, end, command_start = (b"\x1b]133;" + code + b"\x07" for code in (b"A", b"B", b"C"))
+
+    def prompt(command, expected, status=0):
+        os.write(fd, command.encode() + b"\r")
+        output = until(lambda data: ZLE_READY in data)
+        assert output.count(command_start) == 1, output
+        paint = output.split(command_start)[1]
+        assert b"\x1b]133;D;%d\x07" % status in paint, paint
+        for mark in (start, READY, end):
+            assert paint.count(mark) == 1, paint
+        assert start + expected + READY + end in paint.replace(b"\0" + READY, READY), paint
+
+    prompt("PS1='first:%?> '; false", b"first:1> ", 1)
+    prompt("PROMPT='second:%?> '", b"second:0> ")
+    prompt('PS1="prefix:$PS1"', b"prefix:second:0> ")
+    prompt(f'source "{integration}"', b"prefix:second:0> ")
+    for n in range(1, 5):
+        prompt("PS1='tail" + "%" * n + "'", b"tail" + b"%" * (n // 2))
+        prompt("true", b"tail" + b"%" * (n // 2))
+
+    prompt("setopt prompt_subst; tail='%%%'; PS1='expanded:${tail}'", b"expanded:%")
+    prompt("tail='%%%%'", b"expanded:%%")
+
+    # The new hooks run this round in registration order, including on failure.
+    # PROMPT_SUBST must still see the pipeline's status when zsh expands PS1.
+    prompt("theme() { PS1=$'line1\\n%F{red}line2%f:%?:${pipestatus}'; }; "
+           "finish() { PS1+='!'; }; "
+           "precmd_functions+=(theme finish); true | (exit 23)",
+           b"line1\r\n\x1b[31mline2\x1b[39m:23:0 23!", 23)
+    prompt("true", b"line1\r\n\x1b[31mline2\x1b[39m:0:0!")
+    print("PASS zsh: replacements, prefix, re-source, percent tails and multiline theme hooks")
 
 
 def exercise(shell, kind, features=None):
@@ -75,7 +110,11 @@ def exercise(shell, kind, features=None):
             raise AssertionError(f"{kind} timed out; terminal output={output!r}")
 
         try:
-            until(lambda output: READY in output and b"\x1b]133;B\x07" in output)
+            initial = until(lambda output: READY in output and b"\x1b]133;B\x07" in output
+                            and (kind != "zsh" or ZLE_READY in output))
+            if kind == "zsh":
+                assert b"\x1b]133;A\x07> \0" + READY + b"\x1b]133;B\x07" in initial, initial
+                exercise_zsh_marks(fd, until, integration)
             if kind == "fish":
                 # Ordinary themes replace fish_prompt after integration is sourced.
                 # Each new prompt must freshly advertise the adapter after A and
