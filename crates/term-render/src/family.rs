@@ -254,14 +254,30 @@ fn build(candidates: Vec<(Rc<Data>, u32)>) -> Option<FontFaces> {
     Some(FontFaces(faces.try_into().ok()?))
 }
 
+/// All styles share the file buffer when there is only one face to select.
+fn single_face(bytes: Vec<u8>) -> Option<FontFaces> {
+    let picks = pick(&[traits(&bytes, 0)?])?;
+    let font = FontArc::try_from_vec(bytes).ok()?;
+    Some(FontFaces(picks.map(|p| Face {
+        font: font.clone(),
+        index: 0,
+        embolden: p.embolden,
+        slant: p.slant,
+    })))
+}
+
 /// Every face in a font file or collection.
 fn from_file(path: &Path) -> Result<FontFaces, String> {
     let bytes =
         std::fs::read(path).map_err(|e| format!("cannot read font {}: {e}", path.display()))?;
     let count = ttf_parser::fonts_in_collection(&bytes).unwrap_or(1);
-    let data = Rc::new(Data::Read(Rc::new(bytes)));
-    build((0..count).map(|i| (data.clone(), i)).collect())
-        .ok_or_else(|| format!("cannot parse font {}", path.display()))
+    if count == 1 {
+        single_face(bytes)
+    } else {
+        let data = Rc::new(Data::Read(Rc::new(bytes)));
+        build((0..count).map(|i| (data.clone(), i)).collect())
+    }
+    .ok_or_else(|| format!("cannot parse font {}", path.display()))
 }
 
 /// The installed faces of family `name`, or else the one face with that full or PostScript
@@ -466,8 +482,81 @@ mod tests {
         let width = |f: &FontArc| f.outline(id).map(|o| o.bounds.max.x - o.bounds.min.x);
         assert_eq!(width(&faces.face(Style::Regular).font), width(&regular));
         assert_eq!(width(&faces.face(Style::Bold).font), width(&bold));
+        assert_eq!(faces.face(Style::Regular).index, 1);
+        assert_eq!(faces.face(Style::Bold).index, 0);
         assert!(!faces.face(Style::Bold).embolden);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn resolving_a_single_face_file_keeps_only_one_file_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("regular.ttf");
+        std::fs::write(&path, font::REGULAR).unwrap();
+        let spec = FontSpec {
+            regular: Some(path.to_str().unwrap().into()),
+            ..FontSpec::default()
+        };
+        let peak = allocation_counter::measure(|| {
+            let (_, warnings) = FontFaces::resolve(&spec).unwrap();
+            assert!(warnings.is_empty());
+        })
+        .bytes_max;
+        let file_size = font::REGULAR.len() as u64;
+        assert!(
+            peak < 2 * file_size,
+            "peak {peak} bytes for a {file_size}-byte file"
+        );
+    }
+
+    #[test]
+    fn a_single_face_collection_can_override_one_style() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bold.ttc");
+        let bold = font::BUNDLED[Style::Bold as usize];
+        std::fs::write(&path, crate::fallback::tests::collection(&[bold])).unwrap();
+        let (faces, warnings) = FontFaces::resolve(&FontSpec {
+            bold: Some(path.to_str().unwrap().into()),
+            ..FontSpec::default()
+        })
+        .unwrap();
+        use ab_glyph::Font;
+        let selected = faces.face(Style::Bold);
+        assert!(warnings.is_empty());
+        assert_eq!(selected.index, 0);
+        assert!(!selected.embolden && !selected.slant);
+        assert!(selected.font.font_data().starts_with(b"ttcf"));
+        assert_eq!(faces.face(Style::Regular).font.font_data(), font::REGULAR);
+    }
+
+    #[test]
+    fn an_invalid_file_is_fatal_only_for_the_regular_face() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broken.otf");
+        std::fs::write(&path, b"not a font").unwrap();
+        let expected = format!("cannot parse font {}", path.display());
+        let setting = Some(path.to_str().unwrap().to_owned());
+        let regular = FontFaces::resolve(&FontSpec {
+            regular: setting.clone(),
+            ..FontSpec::default()
+        });
+        assert_eq!(regular.err(), Some(expected.clone()));
+        let (faces, warnings) = FontFaces::resolve(&FontSpec {
+            italic: setting,
+            ..FontSpec::default()
+        })
+        .unwrap();
+        assert_eq!(
+            warnings,
+            [format!(
+                "font_italic: {expected}; using the font's own face"
+            )]
+        );
+        use ab_glyph::Font;
+        assert_eq!(
+            faces.face(Style::Italic).font.font_data(),
+            font::BUNDLED[Style::Italic as usize]
+        );
     }
 
     #[test]
