@@ -26,7 +26,11 @@ pub(super) struct Decoder {
     width: usize,
     height: usize,
     scale: (usize, usize),
-    // Rows grow independently: a wider band never forces earlier rows to be recopied.
+    // Only completed bands at the original raster stride are packed. Later
+    // bands grow as independent rows so widening never repacks earlier pixels.
+    raster: (usize, usize),
+    packed: Vec<Pixel>,
+    packed_rows: usize,
     rows: Vec<Vec<Pixel>>,
     pixel_limit: usize,
     paint_budget: usize,
@@ -82,6 +86,9 @@ impl Decoder {
                     _ => 2,
                 },
             ),
+            raster: (0, 0),
+            packed: Vec::new(),
+            packed_rows: 0,
             rows: Vec::new(),
             pixel_limit,
             paint_budget: SIDE * SIDE * 8,
@@ -115,6 +122,7 @@ impl Decoder {
             }
             b'$' => self.x = 0,
             b'-' => {
+                self.pack_band();
                 self.x = 0;
                 self.y += 6;
                 if self.y > SIDE + 5 {
@@ -150,6 +158,9 @@ impl Decoder {
                     ((pad + pan / 2) / pan, 1)
                 };
                 self.grow(w, h)?;
+                if self.y == 0 {
+                    self.raster = (w, h);
+                }
             }
             0 => {}
             _ => return None,
@@ -177,7 +188,7 @@ impl Decoder {
             if bits & (1 << bit) == 0 {
                 continue;
             }
-            let y = self.y + bit;
+            let y = self.y - self.packed_rows + bit;
             if self.rows.len() <= y {
                 self.rows.resize_with(y + 1, Vec::new);
             }
@@ -191,6 +202,29 @@ impl Decoder {
         Some(())
     }
 
+    fn pack_band(&mut self) {
+        let (stride, height) = self.raster;
+        if self.y != self.packed_rows
+            || self.y + 6 > height
+            || self.width != stride
+            || self.scale != (1, 1)
+            || self.rows.len() != 6
+            || !self.rows.iter().all(|row| row.len() == stride)
+        {
+            return;
+        }
+        let needed = (self.y + 6) * stride;
+        let cap = self.packed.capacity();
+        if needed > cap {
+            let target = needed.max(cap * 2).min(height * stride);
+            self.packed.reserve_exact(target - self.packed.len());
+        }
+        for row in self.rows.drain(..) {
+            self.packed.extend_from_slice(&row);
+        }
+        self.packed_rows += 6;
+    }
+
     pub(super) fn finish(mut self) -> Option<Image> {
         self.end_command()?;
         if self.width == 0 {
@@ -199,10 +233,22 @@ impl Decoder {
         self.grow(0, 1)?;
         let width = self.width * self.scale.0;
         let height = self.height * self.scale.1;
-        let mut pixels = Vec::with_capacity(width * height * 4);
-        for y in 0..self.height {
+        let (mut pixels, start_row) = if self.width == self.raster.0 && self.scale == (1, 1) {
+            (
+                std::mem::take(&mut self.packed).into_flattened(),
+                self.packed_rows,
+            )
+        } else {
+            (Vec::new(), 0)
+        };
+        pixels.reserve_exact(width * height * 4 - pixels.len());
+        let rows = self
+            .packed
+            .chunks(self.raster.0.max(1))
+            .chain(self.rows.iter().map(Vec::as_slice))
+            .chain(std::iter::repeat(&[][..]));
+        for row in rows.take(self.height - start_row) {
             let start = pixels.len();
-            let row = self.rows.get(y).map(Vec::as_slice).unwrap_or_default();
             for &pixel in row
                 .iter()
                 .chain(std::iter::repeat(&self.background))
