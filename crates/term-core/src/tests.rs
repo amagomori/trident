@@ -3303,6 +3303,141 @@ fn rerun_marks_lines_that_differ_from_the_last_run() {
     );
 }
 
+#[test]
+fn rerun_compares_only_with_the_same_input_origin() {
+    let mut t = Terminal::new(40, 30);
+    for (origin, output) in [
+        ("", "unknown"),
+        ("", "changed without OSC 7"),
+        ("file:///a", "a"),
+        ("file:///b", "b"),
+        ("file://remote/a", "remote a"),
+        ("file:///a", "a"),
+        ("file:///b", "remote a"),
+        ("file://remote/a", "remote a"),
+    ] {
+        if !origin.is_empty() {
+            t.advance(format!("\x1b]7;{origin}\x07").as_bytes());
+        }
+        t.advance(run("make test", &[output]).as_bytes());
+    }
+    t.advance(b"\x1b]133;A\x07");
+    assert_eq!(
+        marked_rows(&t),
+        [
+            ("changed without OSC 7".into(), ROW_CHANGED),
+            ("remote a".into(), ROW_CHANGED),
+        ]
+    );
+}
+
+#[test]
+fn rerun_uses_the_input_cells_not_the_prompt_or_output_origin() {
+    let mut t = Terminal::new(40, 20);
+    let a = "\x1b]7;file:///a\x07";
+    let b = "\x1b]7;file:///b\x07";
+    t.advance(b.as_bytes());
+    t.advance(run(&format!("{a}cd /b"), &[&format!("{b}first")]).as_bytes());
+    t.advance(run("cd /b", &["other project"]).as_bytes());
+    // Different OSC 8 indices still identify the same directory.
+    t.advance(
+        run(
+            &format!("{a}cd \x1b]8;;https://example.org\x07/b\x1b]8;;\x07"),
+            &["first"],
+        )
+        .as_bytes(),
+    );
+    t.advance(run("cd /b", &["changed in a"]).as_bytes());
+    t.advance(b"\x1b]133;A\x07");
+    assert_eq!(marked_rows(&t), [("changed in a".into(), ROW_CHANGED)]);
+}
+
+#[test]
+fn rerun_ignores_unprinted_padding_before_a_right_prompt() {
+    let mut t = Terminal::new(40, 10);
+    t.advance(b"\x1b]7;file:///a\x07");
+    for result in ["first", "changed"] {
+        t.advance(run("make\x1b[35Gright", &[result]).as_bytes());
+    }
+    t.advance(b"\x1b]133;A\x07");
+    assert_eq!(marked_rows(&t), [("changed".into(), ROW_CHANGED)]);
+}
+
+#[test]
+fn rerun_skips_mixed_and_overwritten_input_without_replacing_the_baseline() {
+    let mut t = Terminal::new(40, 20);
+    t.advance(run("make", &["unreported"]).as_bytes());
+    let a = "\x1b]7;file:///a\x07";
+    let b = "\x1b]7;file:///b\x07";
+    t.advance(run(&format!("ma{a}ke"), &["mixed unreported and a"]).as_bytes());
+    t.advance(run("make", &["first a"]).as_bytes());
+    t.advance(run(&format!("ma{b}ke"), &["mixed a and b"]).as_bytes());
+    // Repaint the saved input with the same text under another origin.
+    t.advance(run("make", &[&format!("{a}\x1b[1A\x1b[3Gmake\r\nrepainted")]).as_bytes());
+    t.advance(run("make", &["first a"]).as_bytes());
+    t.advance(run(&format!("{b}make"), &["first b"]).as_bytes());
+    t.advance(b"\x1b]133;A\x07");
+    assert!(marked_rows(&t).is_empty());
+}
+
+#[test]
+fn rerun_accepts_repainted_prompt_with_intact_input() {
+    let mut t = Terminal::new(40, 10);
+    t.advance(b"\x1b]7;file:///a\x07");
+    t.advance(run("make", &["original"]).as_bytes());
+    t.advance(run("make", &["\x1b[1A\r!\x1b[1B\rchanged"]).as_bytes());
+    t.advance(b"\x1b]133;A\x07");
+    assert_eq!(marked_rows(&t), [("changed".into(), ROW_CHANGED)]);
+}
+
+#[test]
+fn rerun_recognizes_complete_input_rewrapped_before_comparison() {
+    for (old, cols) in [(40, 6), (40, 10), (18, 24)] {
+        let mut t = Terminal::new(old, 20);
+        t.advance(b"\x1b]7;file:///a\x07");
+        let prompt = if old == 18 {
+            "an initially wrapped> "
+        } else {
+            "prompt> "
+        };
+        let run = |output| run("build 界 tests", &[output]).replace("$ ", prompt);
+        t.advance(run("original").as_bytes());
+        t.advance(run("changed").as_bytes());
+        t.resize(cols, 20);
+        t.advance(b"\x1b]133;A\x07");
+        assert!(t.shell.commands.back().unwrap().rerun.is_some());
+        t.resize(40, 20);
+        t.advance(run("changed").as_bytes());
+        t.advance(b"\x1b]133;A\x07");
+        assert!(t.shell.commands.back().unwrap().rerun.is_none());
+    }
+}
+
+#[test]
+fn rerun_recognizes_rewrapped_input_followed_by_styled_blanks() {
+    let mut t = Terminal::new(40, 24);
+    t.advance(b"\x1b]7;file:///a\x07");
+    t.advance(run("make", &["original"]).as_bytes());
+    t.advance(run("make\x1b[41m\x1b[K\x1b[m", &["changed"]).as_bytes());
+    t.resize(8, 24);
+    t.advance(b"\x1b]133;A\x07");
+    assert_eq!(marked_rows(&t), [("changed".into(), ROW_CHANGED)]);
+}
+
+#[test]
+fn rerun_skips_evicted_input_even_when_all_output_is_retained() {
+    let mut t = Terminal::new(40, 3);
+    t.set_scrollback_limit(1);
+    t.advance(b"\x1b]7;file:///a\x07");
+    t.advance(run("make", &["original"]).as_bytes());
+    t.advance(run("make", &["one", "two", "three"]).as_bytes());
+    let c = t.shell.commands.back().unwrap();
+    assert!(c.input_line < t.first_line() && c.output_line == t.first_line());
+    t.advance(run("make", &["original"]).as_bytes());
+    t.advance(b"\x1b]133;A\x07");
+    assert!(marked_rows(&t).is_empty());
+}
+
 fn cargo_test(results: &[&str], secs: &str, pid: u32) -> Vec<String> {
     let mut out = vec![
         format!("   Compiling app v0.1.0 at 2026-11-15T07:02:{secs}Z"),

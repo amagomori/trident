@@ -1,17 +1,15 @@
-//! Compare with last run: when a command ends, its output is diffed line by line against
-//! the previous run of the same command text, and the lines that differ are kept on the
-//! command (in absolute lines, like its OSC 133 marks) for the renderer to mark. Runs only
-//! when a command ends; nothing here touches the output path. Text matching the ignore
-//! patterns (timestamps, durations, PIDs, temp paths by default) is masked before lines
-//! are compared, so runs that differ only there have no marks.
+//! Compare completed runs of the same command in the same reported directory.
+//! Commands without an OSC 7 origin have a separate text-only history.
+//! The renderer marks changed lines after masking ignore patterns such as
+//! timestamps, durations, PIDs and temp paths.
 
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
 
-use crate::{Cell, Command, Flags, Terminal};
+use crate::{Cell, Command, DirectoryOrigin, Flags, Point, Terminal, WorkingDirectory};
 
 /// A viewport row whose output differs from the previous run of its command.
 pub const ROW_CHANGED: u8 = 1;
@@ -157,14 +155,18 @@ impl LineHasher {
     }
 }
 
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct RunKey {
+    directory: Option<Arc<WorkingDirectory>>,
+    text: Arc<str>,
+}
+
 pub(crate) struct Runs {
     pub enabled: bool,
     pub ignore: Ignore,
-    /// Each command's latest run, by command text.
-    last: HashMap<String, Run>,
-    /// Command texts with the run they were stored with, least recent first. An entry
-    /// whose run has since been replaced is stale and skipped.
-    order: VecDeque<(u64, String)>,
+    last: HashMap<RunKey, Run>,
+    /// Least recent first. Replaced runs leave stale entries until eviction.
+    order: VecDeque<(u64, RunKey)>,
     /// Runs stored so far.
     seq: u64,
     stored: usize,
@@ -201,12 +203,12 @@ impl Runs {
     }
 
     /// Line hashes of `key`'s latest run.
-    fn previous(&self, key: &str) -> Option<&[u64]> {
+    fn previous(&self, key: &RunKey) -> Option<&[u64]> {
         self.last.get(key).map(|run| &run.hashes[..])
     }
 
     /// Stores `hashes` as `key`'s latest run, in time independent of how many are stored.
-    fn store(&mut self, key: String, hashes: Vec<u64>) {
+    fn store(&mut self, key: RunKey, hashes: Vec<u64>) {
         self.seq += 1;
         // Each run also counts one line for itself, so commands with no output are bounded.
         self.stored += hashes.len() + 1;
@@ -262,14 +264,72 @@ impl Marks {
 }
 
 impl Terminal {
-    fn command_text(&self, c: &Command) -> String {
+    fn run_key(&self, c: &Command) -> Option<RunKey> {
+        // Only the first input row is saved. A partial or overwritten row
+        // cannot establish which directory the whole command was typed in.
+        if c.continued
+            || !(self.first_line()..self.history + self.rows as u64).contains(&c.input_line)
+        {
+            return None;
+        }
+        // Reflow can place either end of the saved row mid-row. Its last used
+        // cell still ends the input, so align the snapshot there and walk back
+        // to the remapped input mark.
+        let last = self.wrapped_edge(c.input_line, true);
+        let mut live =
+            std::iter::successors(Some(last), |&line| self.wrapped_neighbor(line, false))
+                .flat_map(|line| {
+                    self.line(line)
+                        .cells
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .map(move |(col, cell)| (Point { line, col }, cell))
+                })
+                .filter(|(_, cell)| !cell.flags.contains(Flags::WIDE_WRAP))
+                .skip_while(|(_, cell)| cell.c == ' ' && !cell.flags.contains(Flags::WIDE_SPACER));
+        let input = Point {
+            line: c.input_line,
+            col: c.input_col,
+        };
+        let mut points = Vec::new();
+        let mut input_cells = None;
+        for (i, saved) in c.cells.iter().enumerate().rev() {
+            let (point, cell) = live.next()?;
+            if cell != saved {
+                return None;
+            }
+            if input_cells.is_none() {
+                // Unprinted blanks before a right prompt supply no origin.
+                if cell != &Cell::default() {
+                    points.push(point);
+                }
+                if point == input {
+                    input_cells = Some(&c.cells[i..]);
+                    // When the offset agrees, a left-prompt repaint is harmless.
+                    // Otherwise verify the prefix to establish the new alignment.
+                    if i == c.input_col {
+                        break;
+                    }
+                }
+            }
+        }
         let mut text = String::new();
-        for cell in c.cells.get(c.input_col..).unwrap_or_default() {
+        for cell in input_cells? {
             if !cell.flags.contains(Flags::WIDE_SPACER) {
                 self.push_cell_text(cell, &mut text);
             }
         }
-        text.trim().to_owned()
+        let directory = match self.path_origin(points) {
+            DirectoryOrigin::Reported(cwd) => Some(cwd),
+            DirectoryOrigin::Unreported => None,
+            DirectoryOrigin::Unavailable => return None,
+        };
+        let text = text.trim();
+        (!text.is_empty()).then(|| RunKey {
+            directory,
+            text: text.into(),
+        })
     }
 
     /// Turns compare-with-last-run on or off. Turning it off forgets stored runs and marks.
@@ -325,11 +385,10 @@ impl Terminal {
             return;
         };
         let Some(end) = c.next_prompt else { return };
-        // Only a command's first input row is kept, so wrapped commands could share a key.
-        let key = self.command_text(c);
-        if key.is_empty() || c.continued || c.output_line < self.first_line() || c.gap.is_some() {
+        if c.output_line < self.first_line() || c.gap.is_some() {
             return;
         }
+        let Some(key) = self.run_key(c) else { return };
         let end = end.min(self.history + self.rows as u64);
         let mut starts = Vec::new();
         let mut hashes = Vec::new();
@@ -617,30 +676,37 @@ mod tests {
     fn runs_without_output_are_bounded() {
         let mut runs = super::Runs::default();
         for i in 0..super::MAX_STORED + 10 {
-            runs.store(format!("cd {i}"), Vec::new());
+            runs.store(key(&format!("cd {i}")), Vec::new());
         }
         assert_eq!(runs.last.len(), super::MAX_STORED);
         assert_eq!(runs.order.len(), super::MAX_STORED);
     }
 
+    fn key(text: &str) -> super::RunKey {
+        super::RunKey {
+            directory: None,
+            text: text.into(),
+        }
+    }
+
     #[test]
     fn rerunning_a_command_keeps_it_and_the_order_compact() {
         let mut runs = super::Runs::default();
-        runs.store("make".into(), vec![1; 1000]);
+        runs.store(key("make"), vec![1; 1000]);
         for i in 0..super::MAX_STORED {
-            runs.store("make".into(), vec![2; 1000]);
-            runs.store(format!("ls {}", i % 50), vec![3; 1000]);
+            runs.store(key("make"), vec![2; 1000]);
+            runs.store(key(&format!("ls {}", i % 50)), vec![3; 1000]);
         }
-        assert_eq!(runs.previous("make"), Some(&[2; 1000][..]));
+        assert_eq!(runs.previous(&key("make")), Some(&[2; 1000][..]));
         assert!(runs.order.len() <= 2 * runs.last.len() + 64);
         // The oldest run goes first: `make` was just rerun, so `ls 0` is evicted.
-        runs.store("make".into(), vec![4; 1000]);
+        runs.store(key("make"), vec![4; 1000]);
         runs.store(
-            "big".into(),
+            key("big"),
             vec![5; super::MAX_STORED - 1000 - 49 * 1001 - 1],
         );
-        assert!(runs.previous("make").is_some());
-        assert!(runs.previous("ls 0").is_none());
+        assert!(runs.previous(&key("make")).is_some());
+        assert!(runs.previous(&key("ls 0")).is_none());
         assert!(runs.stored <= super::MAX_STORED);
     }
 

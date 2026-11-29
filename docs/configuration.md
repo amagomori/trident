@@ -133,7 +133,9 @@ integration, the oldest lines go first.
 ## Compare runs
 
 With [shell integration](#shell-integration), Trident compares a command's output with the last
-run of the same command line:
+run of the same command line in the same reported host and directory. It uses the directory
+where the command started, even if the command changes directories. Commands typed before the
+shell reports a directory compare only with other such runs.
 
 - Changed lines get an amber tint and a bar in the left margin.
 - A red tick marks where lines were removed.
