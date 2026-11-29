@@ -57,18 +57,19 @@ fn a_raster_header_and_sparse_rows_do_not_reserve_a_canvas() {
 #[test]
 fn late_raster_changes_preserve_dense_and_sparse_rows() {
     for transparent in [false, true] {
-        for (sx, sy) in [(1, 1), (1, 2), (2, 1)] {
+        for (sx, sy, declared, painted) in [(1, 1, 4, 5), (1, 1, 3, 3), (1, 2, 3, 3), (2, 1, 3, 3)]
+        {
             let mut t = Terminal::new(80, 24);
             let stream = format!(
                 "\x1b[48;2;1;2;3m\x1bP0;{}q\"1;1;3;6#1;2;100;0;0!3~-\
-                 \"{sy};{sx};4;14-#2;2;0;0;100!5@\x1b\\",
+                 \"{sy};{sx};{declared};14-#2;2;0;0;100!{painted}@\x1b\\",
                 u8::from(transparent)
             );
             for chunk in stream.as_bytes().chunks(3) {
                 t.advance(chunk);
             }
             let img = image(&t);
-            assert_eq!((img.width, img.height), (5 * sx, 14 * sy));
+            assert_eq!((img.width, img.height), (painted * sx, 14 * sy));
             for (i, pixel) in img.pixels.as_chunks::<4>().0.iter().enumerate() {
                 let (x, y) = (i as u32 % img.width / sx, i as u32 / img.width / sy);
                 let expected = match (x, y) {
