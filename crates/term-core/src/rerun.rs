@@ -277,7 +277,10 @@ impl Terminal {
         if self.line(c.input_line).cells.get(cols.clone()) != Some(cells) {
             return None;
         }
-        let directory = match self.path_origin(cols.map(|col| Point {
+        // Cursor-addressed right prompts leave unprinted blanks in the
+        // captured text. They carry no evidence about its directory.
+        let printed = cols.filter(|&col| c.cells[col] != Cell::default());
+        let directory = match self.path_origin(printed.map(|col| Point {
             line: c.input_line,
             col,
         })) {

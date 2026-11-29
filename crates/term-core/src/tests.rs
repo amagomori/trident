@@ -3353,6 +3353,17 @@ fn rerun_uses_the_input_cells_not_the_prompt_or_output_origin() {
 }
 
 #[test]
+fn rerun_ignores_unprinted_padding_before_a_right_prompt() {
+    let mut t = Terminal::new(40, 10);
+    t.advance(b"\x1b]7;file:///a\x07");
+    for result in ["first", "changed"] {
+        t.advance(run("make\x1b[35Gright", &[result]).as_bytes());
+    }
+    t.advance(b"\x1b]133;A\x07");
+    assert_eq!(marked_rows(&t), [("changed".into(), ROW_CHANGED)]);
+}
+
+#[test]
 fn rerun_skips_mixed_and_overwritten_input_without_replacing_the_baseline() {
     let mut t = Terminal::new(40, 20);
     t.advance(run("make", &["unreported"]).as_bytes());
