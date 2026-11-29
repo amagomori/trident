@@ -3381,11 +3381,26 @@ fn rerun_skips_mixed_and_overwritten_input_without_replacing_the_baseline() {
 }
 
 #[test]
+fn rerun_accepts_repainted_prompt_with_intact_input() {
+    let mut t = Terminal::new(40, 10);
+    t.advance(b"\x1b]7;file:///a\x07");
+    t.advance(run("make", &["original"]).as_bytes());
+    t.advance(run("make", &["\x1b[1A\r!\x1b[1B\rchanged"]).as_bytes());
+    t.advance(b"\x1b]133;A\x07");
+    assert_eq!(marked_rows(&t), [("changed".into(), ROW_CHANGED)]);
+}
+
+#[test]
 fn rerun_recognizes_complete_input_rewrapped_before_comparison() {
-    for cols in [6, 10] {
-        let mut t = Terminal::new(40, 20);
+    for (old, cols) in [(40, 6), (40, 10), (18, 24)] {
+        let mut t = Terminal::new(old, 20);
         t.advance(b"\x1b]7;file:///a\x07");
-        let run = |output| run("build 界 tests", &[output]).replace("$ ", "prompt> ");
+        let prompt = if old == 18 {
+            "an initially wrapped> "
+        } else {
+            "prompt> "
+        };
+        let run = |output| run("build 界 tests", &[output]).replace("$ ", prompt);
         t.advance(run("original").as_bytes());
         t.advance(run("changed").as_bytes());
         t.resize(cols, 20);

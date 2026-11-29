@@ -272,22 +272,27 @@ impl Terminal {
         {
             return None;
         }
-        self.match_run_key(c, c.input_line).or_else(|| {
-            let first = self.wrapped_edge(c.input_line, false);
-            (first != c.input_line).then(|| self.match_run_key(c, first))?
-        })
-    }
-
-    fn match_run_key(&self, c: &Command, first: u64) -> Option<RunKey> {
-        // Resizing can wrap the snapshot and move the input start. Match the
-        // saved row to retained cells, omitting synthetic wide-glyph padding.
+        // Reflow can place either end of the saved row mid-row. Its last used
+        // cell still ends the input, so align the snapshot there and walk back
+        // to the remapped input mark.
+        let last = self.wrapped_edge(c.input_line, true);
+        let last_cells = &self.line(last).cells;
+        let end = last_cells
+            .iter()
+            .rposition(|cell| cell.c != ' ' || cell.flags.contains(Flags::WIDE_SPACER))?
+            + 1;
         let mut live =
-            std::iter::successors(Some(first), |&line| self.wrapped_neighbor(line, true))
+            std::iter::successors(Some(last), |&line| self.wrapped_neighbor(line, false))
                 .flat_map(|line| {
-                    self.line(line)
-                        .cells
+                    let cells = if line == last {
+                        &last_cells[..end]
+                    } else {
+                        &self.line(line).cells
+                    };
+                    cells
                         .iter()
                         .enumerate()
+                        .rev()
                         .map(move |(col, cell)| (Point { line, col }, cell))
                 })
                 .filter(|(_, cell)| !cell.flags.contains(Flags::WIDE_WRAP));
@@ -296,25 +301,33 @@ impl Terminal {
             col: c.input_col,
         };
         let mut points = Vec::new();
-        let mut text = String::new();
-        let mut in_input = false;
-        for saved in &c.cells {
+        let mut input_cells = None;
+        for (i, saved) in c.cells.iter().enumerate().rev() {
             let (point, cell) = live.next()?;
             if cell != saved {
                 return None;
             }
-            in_input |= point == input;
-            if in_input {
+            if input_cells.is_none() {
+                // Unprinted blanks before a right prompt supply no origin.
                 if cell != &Cell::default() {
                     points.push(point);
                 }
-                if !cell.flags.contains(Flags::WIDE_SPACER) {
-                    self.push_cell_text(cell, &mut text);
+                if point == input {
+                    input_cells = Some(&c.cells[i..]);
+                    // When the offset agrees, a left-prompt repaint is harmless.
+                    // Otherwise verify the prefix to establish the new alignment.
+                    if i == c.input_col {
+                        break;
+                    }
                 }
             }
         }
-        // Cursor-addressed right prompts leave unprinted blanks in the
-        // captured text. They carry no evidence about its directory.
+        let mut text = String::new();
+        for cell in input_cells? {
+            if !cell.flags.contains(Flags::WIDE_SPACER) {
+                self.push_cell_text(cell, &mut text);
+            }
+        }
         let directory = match self.path_origin(points) {
             DirectoryOrigin::Reported(cwd) => Some(cwd),
             DirectoryOrigin::Unreported => None,
