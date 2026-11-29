@@ -276,26 +276,18 @@ impl Terminal {
         // cell still ends the input, so align the snapshot there and walk back
         // to the remapped input mark.
         let last = self.wrapped_edge(c.input_line, true);
-        let last_cells = &self.line(last).cells;
-        let end = last_cells
-            .iter()
-            .rposition(|cell| cell.c != ' ' || cell.flags.contains(Flags::WIDE_SPACER))?
-            + 1;
         let mut live =
             std::iter::successors(Some(last), |&line| self.wrapped_neighbor(line, false))
                 .flat_map(|line| {
-                    let cells = if line == last {
-                        &last_cells[..end]
-                    } else {
-                        &self.line(line).cells
-                    };
-                    cells
+                    self.line(line)
+                        .cells
                         .iter()
                         .enumerate()
                         .rev()
                         .map(move |(col, cell)| (Point { line, col }, cell))
                 })
-                .filter(|(_, cell)| !cell.flags.contains(Flags::WIDE_WRAP));
+                .filter(|(_, cell)| !cell.flags.contains(Flags::WIDE_WRAP))
+                .skip_while(|(_, cell)| cell.c == ' ' && !cell.flags.contains(Flags::WIDE_SPACER));
         let input = Point {
             line: c.input_line,
             col: c.input_col,

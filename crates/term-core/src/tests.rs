@@ -3414,6 +3414,17 @@ fn rerun_recognizes_complete_input_rewrapped_before_comparison() {
 }
 
 #[test]
+fn rerun_recognizes_rewrapped_input_followed_by_styled_blanks() {
+    let mut t = Terminal::new(40, 24);
+    t.advance(b"\x1b]7;file:///a\x07");
+    t.advance(run("make", &["original"]).as_bytes());
+    t.advance(run("make\x1b[41m\x1b[K\x1b[m", &["changed"]).as_bytes());
+    t.resize(8, 24);
+    t.advance(b"\x1b]133;A\x07");
+    assert_eq!(marked_rows(&t), [("changed".into(), ROW_CHANGED)]);
+}
+
+#[test]
 fn rerun_skips_evicted_input_even_when_all_output_is_retained() {
     let mut t = Terminal::new(40, 3);
     t.set_scrollback_limit(1);
