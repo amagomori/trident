@@ -7,6 +7,102 @@ fn image(t: &Terminal) -> &Image {
 }
 
 #[test]
+fn dense_bands_transfer_their_allocation_to_the_image() {
+    let mut decoder = super::Decoder::new(&Terminal::new(80, 24), 0, true);
+    for &b in b"\"1;1;32;18#1;2;100;0;0" {
+        decoder.put(b).unwrap();
+    }
+    for band in 1..=3 {
+        for &b in b"!16~!16~$#2;2;0;0;100@#1" {
+            decoder.put(b).unwrap();
+        }
+        if band < 3 {
+            decoder.put(b'-').unwrap();
+            assert_eq!(decoder.packed.len(), band * 6 * 32);
+            assert!(decoder.rows.is_empty());
+        }
+    }
+    let ptr = decoder.packed.as_ptr().cast::<u8>();
+    let img = decoder.finish().unwrap();
+    assert_eq!(img.pixels.as_ptr(), ptr);
+    assert_eq!((img.width, img.height), (32, 18));
+    for (i, pixel) in img.pixels.as_chunks::<4>().0.iter().enumerate() {
+        let blue = i % (32 * 6) == 0;
+        assert_eq!(
+            *pixel,
+            if blue {
+                [0, 0, 255, 255]
+            } else {
+                [255, 0, 0, 255]
+            }
+        );
+    }
+}
+
+#[test]
+fn a_raster_header_and_sparse_rows_do_not_reserve_a_canvas() {
+    let mut decoder = super::Decoder::new(&Terminal::new(80, 24), 0, true);
+    for &b in b"\"1;1;4096;4096$" {
+        decoder.put(b).unwrap();
+    }
+    assert!(decoder.rows.is_empty());
+    assert_eq!(decoder.packed.capacity(), 0);
+    for &b in b"!2~-@-" {
+        decoder.put(b).unwrap();
+    }
+    assert_eq!(decoder.packed.capacity(), 0);
+    assert_eq!(decoder.rows.iter().map(Vec::len).sum::<usize>(), 13);
+}
+
+#[test]
+fn late_raster_changes_preserve_dense_and_sparse_rows() {
+    for transparent in [false, true] {
+        for (sx, sy, declared, painted) in [(1, 1, 4, 5), (1, 1, 3, 3), (1, 2, 3, 3), (2, 1, 3, 3)]
+        {
+            let mut t = Terminal::new(80, 24);
+            let stream = format!(
+                "\x1b[48;2;1;2;3m\x1bP0;{}q\"1;1;3;6#1;2;100;0;0!3~-\
+                 \"{sy};{sx};{declared};14-#2;2;0;0;100!{painted}@\x1b\\",
+                u8::from(transparent)
+            );
+            for chunk in stream.as_bytes().chunks(3) {
+                t.advance(chunk);
+            }
+            let img = image(&t);
+            assert_eq!((img.width, img.height), (painted * sx, 14 * sy));
+            for (i, pixel) in img.pixels.as_chunks::<4>().0.iter().enumerate() {
+                let (x, y) = (i as u32 % img.width / sx, i as u32 / img.width / sy);
+                let expected = match (x, y) {
+                    (0..3, 0..6) => [255, 0, 0, 255],
+                    (_, 12) => [0, 0, 255, 255],
+                    _ if transparent => [0; 4],
+                    _ => [1, 2, 3, 255],
+                };
+                assert_eq!(*pixel, expected, "at {x},{y}");
+            }
+        }
+    }
+}
+
+#[test]
+fn incomplete_cancelled_and_over_quota_dense_images_are_not_placed() {
+    for suffix in [
+        b"".as_slice(),
+        b"\x18",
+        b"\x1a",
+        b"\"2;1;3;6\x1b\\",
+        b"!4~\x1b\\",
+    ] {
+        let mut t = Terminal::new(80, 24);
+        t.set_image_quota(3 * 6 * 4);
+        t.advance(b"\x1bPq\"1;1;3;6!3~-");
+        t.advance(suffix);
+        assert_eq!(t.image_bytes(), 0);
+        assert_eq!(t.cursor_position(), Some((0, 0)));
+    }
+}
+
+#[test]
 fn img2sixel_golden_at_every_split() {
     // img2sixel 1.10.3: 13x8 red PNG, blue rectangle (2,1) through (5,6).
     let bytes = include_bytes!("img2sixel.six");
