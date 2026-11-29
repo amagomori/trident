@@ -3381,6 +3381,24 @@ fn rerun_skips_mixed_and_overwritten_input_without_replacing_the_baseline() {
 }
 
 #[test]
+fn rerun_recognizes_complete_input_rewrapped_before_comparison() {
+    for cols in [6, 10] {
+        let mut t = Terminal::new(40, 20);
+        t.advance(b"\x1b]7;file:///a\x07");
+        let run = |output| run("build 界 tests", &[output]).replace("$ ", "prompt> ");
+        t.advance(run("original").as_bytes());
+        t.advance(run("changed").as_bytes());
+        t.resize(cols, 20);
+        t.advance(b"\x1b]133;A\x07");
+        assert!(t.shell.commands.back().unwrap().rerun.is_some());
+        t.resize(40, 20);
+        t.advance(run("changed").as_bytes());
+        t.advance(b"\x1b]133;A\x07");
+        assert!(t.shell.commands.back().unwrap().rerun.is_none());
+    }
+}
+
+#[test]
 fn rerun_skips_evicted_input_even_when_all_output_is_retained() {
     let mut t = Terminal::new(40, 3);
     t.set_scrollback_limit(1);

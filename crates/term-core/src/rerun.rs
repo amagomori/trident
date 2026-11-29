@@ -272,28 +272,54 @@ impl Terminal {
         {
             return None;
         }
-        let cols = c.input_col..c.cells.len();
-        let cells = c.cells.get(cols.clone())?;
-        if self.line(c.input_line).cells.get(cols.clone()) != Some(cells) {
-            return None;
+        self.match_run_key(c, c.input_line).or_else(|| {
+            let first = self.wrapped_edge(c.input_line, false);
+            (first != c.input_line).then(|| self.match_run_key(c, first))?
+        })
+    }
+
+    fn match_run_key(&self, c: &Command, first: u64) -> Option<RunKey> {
+        // Resizing can wrap the snapshot and move the input start. Match the
+        // saved row to retained cells, omitting synthetic wide-glyph padding.
+        let mut live =
+            std::iter::successors(Some(first), |&line| self.wrapped_neighbor(line, true))
+                .flat_map(|line| {
+                    self.line(line)
+                        .cells
+                        .iter()
+                        .enumerate()
+                        .map(move |(col, cell)| (Point { line, col }, cell))
+                })
+                .filter(|(_, cell)| !cell.flags.contains(Flags::WIDE_WRAP));
+        let input = Point {
+            line: c.input_line,
+            col: c.input_col,
+        };
+        let mut points = Vec::new();
+        let mut text = String::new();
+        let mut in_input = false;
+        for saved in &c.cells {
+            let (point, cell) = live.next()?;
+            if cell != saved {
+                return None;
+            }
+            in_input |= point == input;
+            if in_input {
+                if cell != &Cell::default() {
+                    points.push(point);
+                }
+                if !cell.flags.contains(Flags::WIDE_SPACER) {
+                    self.push_cell_text(cell, &mut text);
+                }
+            }
         }
         // Cursor-addressed right prompts leave unprinted blanks in the
         // captured text. They carry no evidence about its directory.
-        let printed = cols.filter(|&col| c.cells[col] != Cell::default());
-        let directory = match self.path_origin(printed.map(|col| Point {
-            line: c.input_line,
-            col,
-        })) {
+        let directory = match self.path_origin(points) {
             DirectoryOrigin::Reported(cwd) => Some(cwd),
             DirectoryOrigin::Unreported => None,
             DirectoryOrigin::Unavailable => return None,
         };
-        let mut text = String::new();
-        for cell in cells {
-            if !cell.flags.contains(Flags::WIDE_SPACER) {
-                self.push_cell_text(cell, &mut text);
-            }
-        }
         let text = text.trim();
         (!text.is_empty()).then(|| RunKey {
             directory,
